@@ -1,4 +1,11 @@
 #!/usr/bin/env python3
+# ============================================================
+#  War in the North - Save Keys
+#  Author:  Imyala
+#  Version: 1.5
+#  Licensed under MIT. Copyright (c) 2026 Imyala.
+#  Keep this header intact in forks and redistributions.
+# ============================================================
 """
 War in the North (Legacy Edition) - save file tool
 ==================================================
@@ -24,7 +31,7 @@ tool does for you.
 What lives where
 ----------------
     0            session: world path, checkpoint name, class, display string
-    1, 3         world / quest state
+    1, 2, 3      the three heroes' "whole player" state (only the ones ever played are non-empty)
     5, 6, 7      the three heroes' inventories (equipment paths are readable)
     9, 11        small per-slot records
     12, 13, 14   the three heroes' character records  <- level, XP, attributes
@@ -52,15 +59,31 @@ Usage
     python3 witn_save.py transplant --from MINE.sav --into THEIRS.sav --out NEW.sav
     python3 witn_save.py set --hero 0 --level 12 --xp 40000 SAVE.sav --out NEW.sav
     python3 witn_save.py verify SAVE.sav
+    python3 witn_save.py sync-lobby                       fold BYOH banks into newest save
 
-Nothing is ever written in place: every command that changes something needs
---out and refuses to overwrite an existing file.
+Most commands never write in place: they need --out and refuse to overwrite.
+The one exception is 'sync-lobby', which updates your newest campaign save so
+the lobby/save-list level is right without playing first - it keeps a .bak and
+verifies every chunk's CRC before writing (pass --out to write a copy instead).
 """
+
+__author__ = 'Imyala'
+__license__ = 'MIT'
+__credits__ = ['Imyala']
 import argparse, os, re, struct, sys, zlib
 
 NCHUNK, SUMMARY = 29, 0x200
 HDR = 4 + 4 * NCHUNK + SUMMARY          # 0x278
-STAMP = 0x0007EE02
+# Per-chunk format stamp = the Steam changelist of the game build that wrote
+# the chunk (the engine's build-info constructor stores it; Patch 1 moved it
+# from 519682 to 530219).  A save can legitimately mix stamps once the game
+# has been updated mid-playthrough, so verify() only flags stamps it has never
+# seen.  Never rewrite a stamp: the engine wrote it, leave it.
+STAMPS = {
+    0x0007EE02: 'launch build (changelist 519682)',
+    0x0008172B: 'Patch 1 / v1.000.003 (changelist 530219)',
+}
+STAMP = 0x0007EE02          # kept for older scripts that import it
 
 HERO_STATS = (12, 13, 14)
 # every chunk that belongs to a hero, grouped so index 0/1/2 is the same hero
@@ -178,6 +201,9 @@ def cmd_latest(a):
 
 def cmd_chunks(a):
     s = Sav(a.sav)
+    seen = {struct.unpack_from('>I', c, 4)[0] for c in s.chunks if c}
+    for st in sorted(seen):
+        print(f" stamp {st:08x} = {STAMPS.get(st, 'unknown build')}")
     print(" idx   bytes  stamp     crc       first payload bytes")
     for i, c in enumerate(s.chunks):
         if not c:
@@ -194,8 +220,9 @@ def cmd_verify(a):
     for i, c in enumerate(s.chunks):
         if c and not Sav.crc_ok(c):
             print(f"  chunk {i}: CRC mismatch"); ok = False
-        if c and struct.unpack_from('>I', c, 4)[0] != STAMP:
-            print(f"  chunk {i}: unexpected format stamp"); ok = False
+        if c and struct.unpack_from('>I', c, 4)[0] not in STAMPS:
+            print(f"  chunk {i}: unknown format stamp "
+                  f"{struct.unpack_from('>I', c, 4)[0]:08x} (a newer game build?)"); ok = False
     if s.build()[:len(s.raw)] != s.raw:
         print("  file does not round-trip"); ok = False
     print("OK" if ok else "PROBLEMS FOUND")
@@ -262,6 +289,154 @@ def cmd_set(a):
     _out(a.out, s.build(), a.force)
 
 
+# ----------------------------------------------------- Bring Your Own Hero --
+# Fold the BYOH bank files (byoh_<hero>.bin, written by the co-op mod; older
+# builds wrote imyala_<hero>.bin, still read) into a
+# campaign .sav so the SAVE-SELECT LIST and lobby show the hero's real level
+# straight away, without having to play a mission first.  The bank holds the
+# same six save chunks per hero the mod ships over the wire; each is a whole
+# .sav chunk (12-byte header + payload), so it drops straight into the file.
+BANK_MAGIC = 0x42594D49           # 'IMYB'
+BANK_GROUP_BASE = (1, 5, 9, 12, 15, 18, 23)   # must match GROUP_BASE in byoh.c (1 = whole-player chunk, absent in v1 banks)
+BYOH_SLOT_NAME = ('farin', 'eradan', 'andriel')   # slot 0/1/2 = dwarf/human/elf
+
+
+def parse_bank(path):
+    """-> (slot, {chunk_base: bytes}) or None if not a valid bank.
+    Groups are tagged by chunk base, so v1 banks (no whole-player group)
+    and v2 banks both parse; whatever is absent is simply not in the dict."""
+    d = open(path, 'rb').read()
+    if len(d) < 12 or struct.unpack_from('<I', d, 0)[0] != BANK_MAGIC:
+        return None
+    ver, slot = struct.unpack_from('<II', d, 4)
+    if ver not in (1, 2):
+        return None
+    groups, q = {}, 12
+    while q + 8 <= len(d):
+        base, ln = struct.unpack_from('<II', d, q); q += 8
+        if base not in BANK_GROUP_BASE or q + ln > len(d):
+            return None
+        groups[base] = bytes(d[q:q + ln]); q += ln
+    if 12 not in groups:
+        return None
+    return slot, groups
+
+
+def _rec_level_xp(chunk):
+    """(level, xp) from a hero record chunk, or None if it doesn't look like one."""
+    if len(chunk) < 0x18 or struct.unpack_from('>I', chunk, 0x0c)[0] != 0x140:
+        return None
+    return struct.unpack_from('>I', chunk, LEVEL)[0], struct.unpack_from('>f', chunk, XP)[0]
+
+
+def _further(bl, bx, sl, sx):
+    """True if (bl,bx) is further along than (sl,sx) - higher level, then higher xp."""
+    return bl > sl or (bl == sl and bx > sx)
+
+
+def _synclobby_one(target, d, out, force):
+    """Fold the banks in `d` into one save file. Returns True if it wrote."""
+    s = Sav(target)
+    print(f"target save: {os.path.basename(target)}")
+    changed, applied = False, []
+    for slot in range(3):
+        bank = os.path.join(d, f"byoh_{BYOH_SLOT_NAME[slot]}.bin")
+        if not os.path.isfile(bank):
+            bank = os.path.join(d, f"imyala_{BYOH_SLOT_NAME[slot]}.bin")   # BYOH 1.10 and earlier
+        if not os.path.isfile(bank):
+            continue
+        parsed = parse_bank(bank)
+        if not parsed or parsed[0] != slot:
+            print(f"  {BYOH_SLOT_NAME[slot]}: bank unreadable, skipped"); continue
+        _, groups = parsed
+        # only fold in a hero the bank has carried further than the save
+        rec = groups.get(12)
+        cur = s.chunks[12 + slot]
+        bl = _rec_level_xp(rec) if rec else None
+        sl = _rec_level_xp(bytes(cur)) if cur else None
+        if bl is None:
+            print(f"  {BYOH_SLOT_NAME[slot]}: bank has no record, skipped"); continue
+        if sl and not _further(bl[0], bl[1], sl[0], sl[1]):
+            print(f"  {BYOH_SLOT_NAME[slot]}: save (lvl {sl[0]}) already >= bank (lvl {bl[0]}), skipped")
+            continue
+        for gb, data in groups.items():
+            idx = gb + slot
+            s.chunks[idx] = bytearray(data)
+            Sav.refresh(s.chunks[idx])
+        applied.append((slot, bl[0]))
+        changed = True
+        print(f"  {BYOH_SLOT_NAME[slot]}: folded bank level {bl[0]} into the save")
+    if not changed:
+        print("  nothing to do - this save is already up to date.")
+        return False
+    # refresh the header summary string so the SAVE LIST shows the new level
+    maxlvl = 0
+    for slot in range(3):
+        r = _rec_level_xp(bytes(s.chunks[12 + slot]))
+        if r:
+            maxlvl = max(maxlvl, r[0])
+    if maxlvl:
+        txt = s.summary_raw.decode('utf-16le', 'replace').split('\0')[0]
+        new = re.sub(r'(Level\s+)\d+', lambda m: m.group(1) + str(maxlvl), txt, count=1)
+        enc = new.encode('utf-16le') + b'\0\0'
+        if len(enc) <= len(s.summary_raw):
+            s.summary_raw = bytearray(enc + b'\0' * (len(s.summary_raw) - len(enc)))
+            print(f"  summary now reads: {new}")
+        else:
+            print("  summary too long to rewrite - leaving it (refreshes on your next in-game save)")
+    # safety: rebuild, re-parse, confirm every chunk's CRC before writing
+    rebuilt = s.build()
+    chk = Sav(raw=rebuilt)
+    bad = [i for i, c in enumerate(chk.chunks) if c and not Sav.crc_ok(c)]
+    if bad:
+        print(f"  ABORT: rebuilt save has bad CRC in chunks {bad}, this file left untouched")
+        return False
+    if out:
+        _out(out, rebuilt, force)
+    else:
+        bak = target + '.bak'
+        if not os.path.exists(bak):
+            open(bak, 'wb').write(s.raw)
+            print(f"  backup: {os.path.basename(bak)}")
+        open(target, 'wb').write(rebuilt)
+        print(f"  wrote {os.path.basename(target)} - "
+              f"folded {', '.join('%s lvl %d' % (BYOH_SLOT_NAME[sl], lv) for sl, lv in applied)}")
+    return True
+
+
+def cmd_synclobby(a):
+    d = a.dir or DEFAULT_SAVE_DIR
+    if a.sav:
+        return 0 if _synclobby_one(a.sav, d, a.out, a.force) else 0
+    if not os.path.isdir(d):
+        print(f"save folder not found: {d}"); return 1
+    saves = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith('.sav')]
+    if not saves:
+        print(f"no saves in {d}"); return 1
+    # The character-select "Continue" loads the newest MANUAL save (lotr_*.sav);
+    # the save list shows the newest AUTOsave (auto_*.sav).  Fold into both so
+    # the level is right wherever it's read.  --out only makes sense for one, so
+    # it forces single-target (the newest overall).
+    if a.out:
+        return 0 if _synclobby_one(max(saves, key=os.path.getmtime), d, a.out, a.force) else 0
+    def newest(prefix):
+        m = [p for p in saves if os.path.basename(p).lower().startswith(prefix)]
+        return max(m, key=os.path.getmtime) if m else None
+    targets = []
+    for pfx in ('lotr_', 'auto_'):
+        t = newest(pfx)
+        if t and t not in targets:
+            targets.append(t)
+    if not targets:                       # oddly-named saves: fall back to newest
+        targets = [max(saves, key=os.path.getmtime)]
+    any_written = False
+    for t in targets:
+        any_written |= _synclobby_one(t, d, None, a.force)
+    if not any_written:
+        print("all current saves were already up to date.")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -295,6 +470,14 @@ def main():
     p.add_argument('--attrs', help='up to four comma-separated attribute values')
     p.add_argument('--force', action='store_true')
     p.set_defaults(fn=cmd_set)
+    p = sub.add_parser('sync-lobby',
+                       help='fold the BYOH bank files into your newest campaign save so the '
+                            'save list / lobby show the right level without playing first')
+    p.add_argument('sav', nargs='?', help='a specific .sav (default: newest in the save folder)')
+    p.add_argument('--dir', help='save folder (default: %%LOCALAPPDATA%%\\Aspyr\\War in the North)')
+    p.add_argument('--out', help='write here instead of overwriting in place (in-place keeps a .bak)')
+    p.add_argument('--force', action='store_true')
+    p.set_defaults(fn=cmd_synclobby)
 
     a = ap.parse_args()
     sys.exit(a.fn(a) or 0)
