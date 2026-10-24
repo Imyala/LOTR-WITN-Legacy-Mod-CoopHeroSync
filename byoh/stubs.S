@@ -1,7 +1,7 @@
 /* ============================================================
  *  War in the North - Bring Your Own Hero (BYOH)
  *  Author:  Imyala
- *  Version: 1.12
+ *  Version: 1.13
  *  Licensed under MIT. Copyright (c) 2026 Imyala.
  *  Keep this header intact in forks and redistributions.
  * ============================================================

@@ -2,7 +2,7 @@
 # ============================================================
 #  War in the North - Save Keys
 #  Author:  Imyala
-#  Version: 1.5
+#  Version: 1.6
 #  Licensed under MIT. Copyright (c) 2026 Imyala.
 #  Keep this header intact in forks and redistributions.
 # ============================================================
@@ -309,9 +309,12 @@ def parse_bank(path):
     if len(d) < 12 or struct.unpack_from('<I', d, 0)[0] != BANK_MAGIC:
         return None
     ver, slot = struct.unpack_from('<II', d, 4)
-    if ver not in (1, 2):
+    if ver not in (1, 2, 3):
         return None
-    groups, q = {}, 12
+    # v3 (BYOH 1.13): 8 bytes of FILETIME after the header - the last-write
+    # time of the save the hero was sent from; sync-lobby folds by hand
+    # regardless, so it is only skipped here
+    groups, q = {}, 20 if ver == 3 else 12
     while q + 8 <= len(d):
         base, ln = struct.unpack_from('<II', d, q); q += 8
         if base not in BANK_GROUP_BASE or q + ln > len(d):

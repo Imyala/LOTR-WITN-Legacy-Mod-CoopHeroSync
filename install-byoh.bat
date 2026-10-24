@@ -2,7 +2,7 @@
 rem ============================================================
 rem  War in the North - Bring Your Own Hero
 rem  Author:  Imyala
-rem  Version: 1.12
+rem  Version: 1.13
 rem  Licensed under MIT. Copyright (c) 2026 Imyala.
 rem  Keep this header intact in forks and redistributions.
 rem ============================================================

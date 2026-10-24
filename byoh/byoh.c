@@ -1,7 +1,7 @@
 /* ============================================================
  *  War in the North - Bring Your Own Hero (BYOH)
  *  Author:  Imyala
- *  Version: 1.12
+ *  Version: 1.13
  *  Licensed under MIT. Copyright (c) 2026 Imyala.
  *  Keep this header intact in forks and redistributions.
  * ============================================================
@@ -26,6 +26,17 @@
  * hero's chunks back, and the client banks them on disk.  When the client next
  * plays solo the same ChunkIndexForPlayer hook folds the bank into its own
  * save if the bank is further along.
+ *
+ * 1.13 - ONE CAMPAIGN AT A TIME.  Up to 1.12 the bank was global: whatever
+ * hero came back from the last co-op game was folded into ANY save that was
+ * behind it, including a brand-new game (the "I started over and loaded as
+ * level 13" report).  Now the hero you bring is the one from the campaign you
+ * last loaded (byoh_campaign.txt in the save folder names that save; the mod
+ * writes it every time a save is played, and picks the newest save of that
+ * campaign when you join), and the bank remembers which save the hero left
+ * from: it is folded back only into that save or a later checkpoint of it,
+ * never into a different campaign or a new game.  Old banks (pre-1.13) have
+ * no such memory and are left alone - sync-lobby.bat folds them by hand.
  */
 
 typedef unsigned char u8;
@@ -253,7 +264,7 @@ static const u8 GROUP_BASE[NGROUP] = { 1, 5, 9, 12, 15, 18, 23 };   /* chunk bas
 #define SAVE_HDR 0x278
 #define SAVE_NCHUNK 29
 #define PROTO 2                 /* 2: hero sets carry the whole-player chunk (group 0) */
-#define BANK_VER 2              /* bank file version; v1 banks (6 groups, no whole-player) still load */
+#define BANK_VER 3              /* 3 (1.13): the bank carries the last-write time of the save the hero left from; v1/v2 banks load but are never folded automatically */
 
 /* protocol kinds */
 enum { K_HELLO_C = 0, K_HELLO_H = 1, K_HERO = 2, K_BACK = 3, K_SYNC = 4, K_PRIMARY = 5,
@@ -267,6 +278,7 @@ static const char SLOT_NAME[NSLOT][8] = { "farin", "eradan", "andriel" };
  * who are not me, and their files should not carry my handle. */
 #define LOG_NAME    "byoh.log"
 #define BANK_PREFIX "byoh_"      /* byoh_farin.bin, byoh_eradan.bin, byoh_andriel.bin */
+#define CAMPAIGN_NAME "byoh_campaign.txt"   /* 1.13: the file name of the save being played */
 
 /* The engine's base Message vtable has 83 slots (offset 0..0x290).  Real
  * network messages (ForceLeaveGameMsg=11, SaveStateMsg=17) override only the
@@ -303,6 +315,23 @@ static struct {
     u8   bank_loaded;
     HeroSet bank[NSLOT];           /* what is on disk (byoh_<hero>.bin) */
     u8   bank_ok[NSLOT];
+    /* 1.13: which campaign a bank belongs to.  A hero comes back into the save
+     * it left from (bank_src = that save's last-write time) or a later
+     * checkpoint of it (written before the bank itself), and nothing else. */
+    FILETIME bank_src[NSLOT];      /* last-write time of the save the hero was sent from */
+    FILETIME bank_time[NSLOT];     /* last-write time of the bank file itself */
+    u8   bank_legacy[NSLOT];       /* v1/v2 bank: no window, never folded automatically */
+    u8   fold_said[NSLOT];         /* "not folded because ..." said once per load */
+    /* 1.13: the campaign being played - the .sav the game loaded, found by
+     * matching its hero chunks against the files in the save folder */
+    u8   camp_scanned;
+    u8   camp_ok;
+    u32  camp_key;                 /* hash of SaveData's hero chunks at the last scan */
+    FILETIME camp_time;
+    char camp_name[260];
+    /* client: the save the heroes were sent from this session */
+    u8   c_src_ok;
+    FILETIME c_src_time;
     u8   key_was;
     u8   nosend;                   /* set if byoh_nosend.txt exists: register but never send */
     GetKeyState_t async_key;       /* user32!GetAsyncKeyState, resolved at start (GetKeyState never sees this engine's raw input) */
@@ -482,8 +511,22 @@ INL int write_whole(const char *path, const u8 *d, u32 n)
     return ok;
 }
 
-/* newest *.sav in the save folder (by last-write time) -> path in out */
-INL int newest_save(char *out, u32 cap)
+INL i32 ft_cmp(const FILETIME *a, const FILETIME *b) { return IMP(CompareFileTime_t, E.iat_CompareFileTime)(a, b); }
+/* last-write time of one file (FindFirstFile on the exact path) */
+INL int file_time(const char *path, FILETIME *ft)
+{
+    WIN32_FIND_DATAA fd;
+    HANDLE h = IMP(FindFirstFileA_t, E.iat_FindFirstFileA)(path, &fd);
+    if (h == INVALID_HANDLE) return 0;
+    IMP(FindClose_t, E.iat_FindClose)(h);
+    *ft = fd.ftLastWriteTime; return 1;
+}
+
+/* newest *.sav in the save folder (by last-write time) -> path in out.
+ * 1.13: `since` (may be null) drops every file written before it, so the
+ * newest save OF THE CAMPAIGN LAST LOADED is found by passing that save's
+ * own time - anything newer can only be a later checkpoint of it. */
+INL int newest_save_since(char *out, u32 cap, const FILETIME *since, FILETIME *when)
 {
     ensure_dir(); if (!G.dir[0]) return 0;
     char pat[400]; pat[0] = 0; scat(pat, sizeof pat, G.dir); scat(pat, sizeof pat, "*.sav");
@@ -492,13 +535,107 @@ INL int newest_save(char *out, u32 cap)
     if (h == INVALID_HANDLE) return 0;
     do {
         if (fd.dwFileAttributes & 0x10) continue;
-        if (!found || IMP(CompareFileTime_t, E.iat_CompareFileTime)(&fd.ftLastWriteTime, &best) > 0) {
+        if (since && ft_cmp(&fd.ftLastWriteTime, since) < 0) continue;
+        if (!found || ft_cmp(&fd.ftLastWriteTime, &best) > 0) {
             best = fd.ftLastWriteTime; found = 1;
             out[0] = 0; scat(out, cap, G.dir); scat(out, cap, fd.cFileName);
         }
     } while (IMP(FindNextFileA_t, E.iat_FindNextFileA)(h, &fd));
     IMP(FindClose_t, E.iat_FindClose)(h);
+    if (found && when) *when = best;
     return found;
+}
+
+/* ---------------------------------------------------- the campaign (1.13) */
+/* FNV-1a over the bytes of the hero chunks: chunks 12/13/14 (records) and
+ * 5/6/7 (inventories).  The same six bytes-for-bytes in a .sav and in
+ * SaveData identify the file the game loaded. */
+INL u32 fnv(u32 h, const u8 *d, u32 n) { for (u32 i = 0; i < n; i++) { h ^= d[i]; h *= 16777619u; } return h; }
+static const u8 CAMP_CHUNKS[6] = { 12, 13, 14, 5, 6, 7 };
+INL u32 sd_hero_hash(int records_only)
+{
+    u32 h = 2166136261u;
+    for (int k = 0; k < (records_only ? 3 : 6); k++) {
+        const u8 *b; u32 n = sd_bytes(CAMP_CHUNKS[k], &b);
+        h = fnv(h, (const u8*)&n, 4); h = fnv(h, b, n);
+    }
+    return h;
+}
+INL int save_hero_hash(const u8 *d, u32 n, int records_only, u32 *out)
+{
+    if (n < SAVE_HDR || rd32(d) != 99) return 0;
+    u32 off[SAVE_NCHUNK + 1]; off[0] = SAVE_HDR;
+    for (int i = 0; i < SAVE_NCHUNK; i++) { off[i + 1] = off[i] + rd32(d + 4 + 4 * i); if (off[i + 1] > n) return 0; }
+    u32 h = 2166136261u;
+    for (int k = 0; k < (records_only ? 3 : 6); k++) {
+        u32 idx = CAMP_CHUNKS[k], len = off[idx + 1] - off[idx];
+        h = fnv(h, (const u8*)&len, 4); h = fnv(h, d + off[idx], len);
+    }
+    *out = h; return 1;
+}
+/* Which .sav did the game just load?  Scan the save folder for the file whose
+ * hero chunks are the bytes now in SaveData (newest such file wins; a second
+ * pass matches on the three records alone in case an inventory chunk is
+ * re-padded on load).  Remembered in G.camp_* and written to
+ * byoh_campaign.txt, which client_collect reads when joining a game.  Runs
+ * once per load: the hash of SaveData's hero chunks changes with every load
+ * and every checkpoint, and the scan is skipped while it is unchanged. */
+INL void campaign_scan(void)
+{
+    u32 key = sd_hero_hash(0);
+    if (G.camp_scanned && key == G.camp_key) return;
+    G.camp_scanned = 1; G.camp_key = key; G.camp_ok = 0;
+    for (int s = 0; s < NSLOT; s++) G.fold_said[s] = 0;
+    ensure_dir(); if (!G.dir[0]) return;
+    u32 key_rec = sd_hero_hash(1);
+    for (int pass = 0; pass < 2 && !G.camp_ok; pass++) {
+        char pat[400]; pat[0] = 0; scat(pat, sizeof pat, G.dir); scat(pat, sizeof pat, "*.sav");
+        WIN32_FIND_DATAA fd; FILETIME best = { 0, 0 };
+        HANDLE h = IMP(FindFirstFileA_t, E.iat_FindFirstFileA)(pat, &fd);
+        if (h == INVALID_HANDLE) break;
+        do {
+            if (fd.dwFileAttributes & 0x10) continue;
+            if (G.camp_ok && ft_cmp(&fd.ftLastWriteTime, &best) <= 0) continue;   /* older than the match we have */
+            char p[400]; p[0] = 0; scat(p, sizeof p, G.dir); scat(p, sizeof p, fd.cFileName);
+            u32 n = 0; u8 *d = read_whole(p, &n);
+            if (!d) continue;
+            u32 hh = 0; int ok = save_hero_hash(d, n, pass, &hh);
+            xfree(d);
+            if (!ok || hh != (pass ? key_rec : key)) continue;
+            best = fd.ftLastWriteTime; G.camp_ok = 1; G.camp_time = best;
+            u32 i = 0; while (fd.cFileName[i] && i + 1 < sizeof G.camp_name) { G.camp_name[i] = fd.cFileName[i]; i++; } G.camp_name[i] = 0;
+        } while (IMP(FindNextFileA_t, E.iat_FindNextFileA)(h, &fd));
+        IMP(FindClose_t, E.iat_FindClose)(h);
+        if (G.camp_ok && pass) log_line("[byoh] campaign: matched on the hero records alone");
+    }
+    if (!G.camp_ok) { log_line("[byoh] campaign: the loaded save is not a file in the save folder - no bank will be folded into it"); return; }
+    char mk[400]; mk[0] = 0; scat(mk, sizeof mk, G.dir); scat(mk, sizeof mk, CAMPAIGN_NAME);
+    write_whole(mk, (const u8*)G.camp_name, slen(G.camp_name));
+    logf2("campaign: playing ", G.camp_name);
+}
+/* The campaign the player last loaded, from byoh_campaign.txt: the named
+ * save's file time in *named, the marker's own write time (= when that save
+ * was loaded) in *written.  0 when there is no marker or its file is gone. */
+INL int campaign_marker(FILETIME *named, FILETIME *written, char *name, u32 cap)
+{
+    ensure_dir(); if (!G.dir[0]) return 0;
+    char mk[400]; mk[0] = 0; scat(mk, sizeof mk, G.dir); scat(mk, sizeof mk, CAMPAIGN_NAME);
+    u32 n = 0; u8 *d = read_whole(mk, &n);
+    if (!d) return 0;
+    if (!file_time(mk, written)) { xfree(d); return 0; }
+    u32 i = 0, o = 0;
+    while (i < n && (d[i] == ' ' || d[i] == '\t' || d[i] == '\r' || d[i] == '\n')) i++;
+    while (i < n && d[i] != '\r' && d[i] != '\n' && d[i] != '\\' && d[i] != '/' && o + 1 < cap) name[o++] = (char)d[i++];
+    name[o] = 0; xfree(d);
+    if (!o) return 0;
+    char p[400]; p[0] = 0; scat(p, sizeof p, G.dir); scat(p, sizeof p, name);
+    return file_time(p, named);
+}
+/* does bank `slot` belong to a save written at `t`?  (v3 banks only) */
+INL int bank_applies(u32 slot, const FILETIME *t)
+{
+    if (!G.bank_ok[slot] || G.bank_legacy[slot]) return 0;
+    return ft_cmp(&G.bank_src[slot], t) <= 0 && ft_cmp(t, &G.bank_time[slot]) <= 0;
 }
 
 /* pull the six chunks of every hero out of a version-99 save image */
@@ -518,8 +655,9 @@ INL int save_to_sets(const u8 *d, u32 n, HeroSet sets[NSLOT])
 /* bank file: "IMYB" u32 ver u32 slot  then NGROUP x { u32 group u32 len bytes } */
 INL int bank_deserialize(u32 slot, const u8 *d, u32 n, HeroSet *out);
 INL void bank_path(char *p, u32 cap, u32 slot) { p[0] = 0; scat(p, cap, G.dir); scat(p, cap, BANK_PREFIX); scat(p, cap, SLOT_NAME[slot]); scat(p, cap, ".bin"); }
-/* 1.10 and earlier wrote imyala_<hero>.bin; read that if the new name is absent (never written again) */
-INL void bank_path_legacy(char *p, u32 cap, u32 slot) { p[0] = 0; scat(p, cap, G.dir); scat(p, cap, "imyala_"); scat(p, cap, SLOT_NAME[slot]); scat(p, cap, ".bin"); }
+/* (1.13: the imyala_<hero>.bin name of 1.10 and earlier is no longer read -
+ * those files predate the campaign window and would only ever hold a stale
+ * hero.  sync-lobby.bat still folds one by hand if it is wanted.) */
 INL void bank_load(void)
 {
     if (G.bank_loaded) return;
@@ -527,21 +665,26 @@ INL void bank_load(void)
     for (u32 s = 0; s < NSLOT; s++) {
         char p[400]; bank_path(p, sizeof p, s);
         u32 n = 0; u8 *d = read_whole(p, &n);
-        if (!d) { bank_path_legacy(p, sizeof p, s); d = read_whole(p, &n); if (d) logf2("bank: read the old file name for ", SLOT_NAME[s]); }
         if (!d) continue;
         int ok = bank_deserialize(s, d, n, &G.bank[s]);
         xfree(d);
         if (!ok) hs_free(&G.bank[s]);
         G.bank_ok[s] = (u8)ok;
-        if (ok) { u32 l = 0, x = 0; rec_level(&G.bank[s].g[GROUP_RECORD], &l, &x); char t[200]; t[0] = 0; scat(t, sizeof t, "[byoh] bank "); scat(t, sizeof t, SLOT_NAME[s]); scat(t, sizeof t, " loaded, level "); scat_u(t, sizeof t, l); log_line(t); }
+        if (!ok) continue;
+        if (!file_time(p, &G.bank_time[s])) { G.bank_ok[s] = 0; hs_free(&G.bank[s]); continue; }
+        u32 l = 0, x = 0; rec_level(&G.bank[s].g[GROUP_RECORD], &l, &x);
+        char t[200]; t[0] = 0; scat(t, sizeof t, "[byoh] bank "); scat(t, sizeof t, SLOT_NAME[s]); scat(t, sizeof t, " loaded, level "); scat_u(t, sizeof t, l);
+        scat(t, sizeof t, G.bank_legacy[s] ? " (pre-1.13, no campaign: kept but never folded by itself - sync-lobby.bat folds it, or delete it)" : " (1.13, tied to the save it left from)"); log_line(t);
     }
 }
 INL u8 *bank_serialize(u32 slot, const HeroSet *h, u32 *outlen)
 {
-    u32 n = 12; for (int g = 0; g < NGROUP; g++) n += 8 + h->g[g].total;
+    u32 n = 20; for (int g = 0; g < NGROUP; g++) n += 8 + h->g[g].total;
     u8 *d = xalloc(n); if (!d) { *outlen = 0; return 0; }
     wr32(d, 0x42594d49u); wr32(d + 4, BANK_VER); wr32(d + 8, slot);
-    u32 q = 12;
+    /* 1.13: the last-write time of the save this hero was sent from */
+    wr32(d + 12, G.c_src_ok ? G.c_src_time.dwLowDateTime : 0); wr32(d + 16, G.c_src_ok ? G.c_src_time.dwHighDateTime : 0);
+    u32 q = 20;
     for (int g = 0; g < NGROUP; g++) { wr32(d + q, GROUP_BASE[g]); wr32(d + q + 4, h->g[g].total); q += 8; if (h->g[g].total) memcpy(d + q, h->g[g].data, h->g[g].total); q += h->g[g].total; }
     *outlen = n; return d;
 }
@@ -549,8 +692,15 @@ INL int bank_deserialize(u32 slot, const u8 *d, u32 n, HeroSet *out)
 {
     int ok = n >= 12 && rd32(d) == 0x42594d49u && rd32(d + 8) == slot;
     u32 ver = ok ? rd32(d + 4) : 0;
-    if (ver != 1 && ver != BANK_VER) return 0;
+    if (ver != 1 && ver != 2 && ver != BANK_VER) return 0;
     u32 q = 12;
+    G.bank_legacy[slot] = 1; G.bank_src[slot].dwLowDateTime = G.bank_src[slot].dwHighDateTime = 0;
+    if (ver == BANK_VER) {
+        if (n < 20) return 0;
+        G.bank_src[slot].dwLowDateTime = rd32(d + 12); G.bank_src[slot].dwHighDateTime = rd32(d + 16); q = 20;
+        /* a bank written without a known source save (never in practice) has no window either */
+        G.bank_legacy[slot] = (G.bank_src[slot].dwLowDateTime | G.bank_src[slot].dwHighDateTime) == 0;
+    }
     /* groups are tagged by chunk base, so a v1 bank (written without the
      * whole-player group) is read by tag: whatever is absent stays !done */
     for (int g = 0; g < NGROUP; g++) cb_free(&out->g[g]);
@@ -575,9 +725,12 @@ INL void bank_store(u32 slot, const HeroSet *h)
     hs_free(&G.bank[slot]);
     for (int g = 0; g < NGROUP; g++) { if (h->g[g].done) cb_set(&G.bank[slot].g[g], h->g[g].data, h->g[g].total); else cb_free(&G.bank[slot].g[g]); }
     G.bank_ok[slot] = 1; G.bank_loaded = 1;
+    G.bank_src[slot] = G.c_src_time; G.bank_legacy[slot] = !G.c_src_ok;
+    if (!file_time(p, &G.bank_time[slot])) G.bank_ok[slot] = 0;
     u32 l = 0, x = 0; rec_level(&G.bank[slot].g[GROUP_RECORD], &l, &x);
     char t[200]; t[0] = 0; scat(t, sizeof t, ok ? "[byoh] banked " : "[byoh] FAILED to bank "); scat(t, sizeof t, SLOT_NAME[slot]);
-    scat(t, sizeof t, " level "); scat_u(t, sizeof t, l); scat(t, sizeof t, " -> "); scat(t, sizeof t, file_name(p)); log_line(t);
+    scat(t, sizeof t, " level "); scat_u(t, sizeof t, l); scat(t, sizeof t, " -> "); scat(t, sizeof t, file_name(p));
+    scat(t, sizeof t, G.c_src_ok ? " (for the campaign it came from)" : " (source save unknown: not folded by itself)"); log_line(t);
 }
 
 /* ------------------------------------------------------------- messages */
@@ -689,25 +842,43 @@ INL int accept_piece(HeroSet *h, u8 group, u32 total, u32 offset, const u8 *data
     return 1;
 }
 
-/* the client's own heroes: newest solo save, with anything better from the bank */
+/* the client's own heroes (1.13): the newest save of the campaign the player
+ * last loaded (byoh_campaign.txt), else simply the newest save; plus the
+ * bank on top when it belongs to that very save and is further along. */
 INL int client_collect(HeroSet sets[NSLOT])
 {
     memset(sets, 0, sizeof(HeroSet) * NSLOT);
     bank_load();
-    char path[400]; int have = 0;
-    if (newest_save(path, sizeof path)) {
+    char path[400]; int have = 0, found;
+    FILETIME named, written, when; char mname[260];
+    G.c_src_ok = 0;
+    if (campaign_marker(&named, &written, mname, sizeof mname)) {
+        /* the marked save, or any checkpoint written since it was loaded
+         * (only the campaign being played can have written one) */
+        found = newest_save_since(path, sizeof path, &written, &when);
+        if (!found) { path[0] = 0; scat(path, sizeof path, G.dir); scat(path, sizeof path, mname); when = named; found = 1; }
+        logf2("client: campaign ", mname);
+    } else {
+        found = newest_save_since(path, sizeof path, 0, &when);
+        if (found) log_line("[byoh] client: no byoh_campaign.txt yet (play any save once to set it) - using the newest save");
+    }
+    if (found) {
         u32 n = 0; u8 *d = read_whole(path, &n);
         if (d) { have = save_to_sets(d, n, sets); xfree(d); }
         logf2(have ? "client: read " : "client: could not parse ", file_name(path));
+        if (have) { G.c_src_time = when; G.c_src_ok = 1; }
     } else log_line("[byoh] client: no .sav found");
     for (u32 s = 0; s < NSLOT; s++) {
         if (!G.bank_ok[s]) continue;
         u32 bl, bx, sl = 0, sx = 0;
         if (!rec_level(&G.bank[s].g[GROUP_RECORD], &bl, &bx)) continue;
-        int use_bank = !have || !rec_level(&sets[s].g[GROUP_RECORD], &sl, &sx) || further(bl, bx, sl, sx);
+        if (G.bank_legacy[s]) { logf2("client: ignoring the pre-1.13 bank for ", SLOT_NAME[s]); continue; }
+        if (!have || !G.c_src_ok) { logf2("client: no save to tie the bank to, bank not used for ", SLOT_NAME[s]); continue; }
+        if (!bank_applies(s, &G.c_src_time)) { logf2("client: bank belongs to another campaign, not used for ", SLOT_NAME[s]); continue; }
+        int use_bank = !rec_level(&sets[s].g[GROUP_RECORD], &sl, &sx) || further(bl, bx, sl, sx);
         if (use_bank) {
             for (int g = 0; g < NGROUP; g++)
-                if (G.bank[s].g[g].done) cb_set(&sets[s].g[g], G.bank[s].g[g].data, G.bank[s].g[g].total);   /* a v1 bank has no whole-player chunk: keep the save's */
+                if (G.bank[s].g[g].done) cb_set(&sets[s].g[g], G.bank[s].g[g].data, G.bank[s].g[g].total);
             logf2("client: bank is newer for ", SLOT_NAME[s]);
         }
     }
@@ -1506,9 +1677,20 @@ INL int is_store_caller(uptr ret)
 INL void fold_bank(u32 slot, const char *why)
 {
     bank_load();
+    campaign_scan();                 /* 1.13: which save is this? (also keeps byoh_campaign.txt current) */
     if (!G.bank_ok[slot]) return;
     u32 bl, bx, sl = 0, sx = 0;
     if (!rec_level(&G.bank[slot].g[GROUP_RECORD], &bl, &bx)) return;
+    /* 1.13: only into the save the hero left from, or a later checkpoint of
+     * it written before the bank - never into another campaign or a new game */
+    const char *no = 0;
+    if (G.bank_legacy[slot]) no = "it is a pre-1.13 bank with no campaign (sync-lobby.bat folds it by hand)";
+    else if (!G.camp_ok) no = "this save could not be matched to a file in the save folder";
+    else if (!bank_applies(slot, &G.camp_time)) no = "this save is a different campaign (or a new game)";
+    if (no) {
+        if (!G.fold_said[slot]) { G.fold_said[slot] = 1; char t[300]; t[0] = 0; scat(t, sizeof t, "[byoh] bank "); scat(t, sizeof t, SLOT_NAME[slot]); scat(t, sizeof t, " level "); scat_u(t, sizeof t, bl); scat(t, sizeof t, " not folded: "); scat(t, sizeof t, no); log_line(t); }
+        return;
+    }
     int have = sd_rec_level(slot, &sl, &sx);
     if (have && !further(bl, bx, sl, sx)) return;
     sd_apply(slot, &G.bank[slot], why);

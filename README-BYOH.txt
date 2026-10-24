@@ -1,7 +1,7 @@
 ============================================================
  War in the North - Bring Your Own Hero
  Author:  Imyala
- Version: 1.12
+ Version: 1.13
  Licensed under MIT. Copyright (c) 2026 Imyala.
  Keep this header intact in forks and redistributions.
 ============================================================
@@ -21,6 +21,42 @@ WHAT IT IS
   itself carries the character over the network.  No shared folder, nobody
   editing saves by hand.
 
+
+1.13 - WHAT CHANGED (one campaign at a time)
+  The report: "I deleted every save, started a new game, and loaded as level
+  13."  Not the game - the mod.  Up to 1.12 the bank (byoh_<hero>.bin, your
+  hero as it last came back from co-op) was global: it was folded into ANY
+  save it was ahead of, and a new game is behind everything.  So after one
+  co-op session, every new game got the co-op hero pushed into it, and the
+  game's own party catch-up then lifted the other two heroes to match.
+
+  1.13 ties everything to the campaign you are playing:
+
+    * The hero you bring to a friend's game is the one from the save you
+      LAST LOADED (byoh_campaign.txt in the save folder names it; the mod
+      writes it every time a save is played), at that campaign's newest
+      checkpoint.  Load campaign A, join a friend: campaign A's hero goes.
+      Load campaign B with another friend: B's hero goes.  Nothing else.
+    * What comes back from co-op is banked with a note of which save it
+      left from, and is folded back into THAT save or a later checkpoint of
+      it only - never into a different campaign, never into a new game.
+      Once you have played that campaign one checkpoint further the bank is
+      spent and stays out of the way.
+    * Banks written by 1.12 and earlier carry no such note.  They still
+      load but are never folded by themselves: the log says so, and
+      sync-lobby.bat folds one by hand if you want it.  The 1.10 file names
+      (imyala_<hero>.bin) are not read at all any more - delete them.
+
+  If you have hit the bug: quit, delete byoh_*.bin and imyala_*.bin from
+  %LOCALAPPDATA%\Aspyr\War in the North (keep a copy if you want that hero
+  back), delete the saves that came out at the wrong level, install 1.13,
+  start again.  Your friend does the same on his side.
+
+  One habit that matters: the "campaign you last loaded" is the last save
+  you actually PLAYED (the marker is written when a level loads with that
+  save, not when you pick it in a menu).  A brand-new game has no save file
+  until its first checkpoint, so play to the first checkpoint before
+  joining a friend with a fresh character.
 
 1.12 - WHAT CHANGED (the "gained a level" popup, and the spare hero for good)
   The friend's host log from 1.10 finally named the spare-hero path.  Every
@@ -439,10 +475,13 @@ CHAT NAMES (1.10)
 
 WHERE YOUR PROGRESS LIVES
   byoh_farin.bin / byoh_eradan.bin / byoh_andriel.bin in your save
-  folder - one per hero, written every time the host's game saves.  When you
-  next play solo the game folds the newer of {your save, that file} in, so a
-  stale copy can never roll you back.  No existing .sav is ever modified.
-  Back up your save folder once before you start anyway.
+  folder - one per hero, written every time the host's game saves, each
+  remembering which save the hero left from.  When you next play THAT
+  campaign the game folds the newer of {your save, that file} in, so a
+  stale copy can never roll you back; other campaigns and new games are
+  left alone (1.13).  byoh_campaign.txt names the save you last played -
+  the one whose hero you bring to a friend's game.  No existing .sav is ever
+  modified.  Back up your save folder once before you start anyway.
 
 
 MAKING THE LOBBY / SAVE LIST SHOW THE RIGHT LEVEL
