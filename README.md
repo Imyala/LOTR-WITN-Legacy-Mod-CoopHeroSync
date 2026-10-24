@@ -1,17 +1,4 @@
-Bring Your Own Hero — Co-op Mod
-
-Lets a joining player use their own character in a friend's game instead of taking over one of the host's heroes. Your hero, level, skills and gear come with you, and any progress you make is saved back to your own file — not the host's.
-
-Please back up your saves before you start. I've tested it as much as I can, but there may be situations we haven't run into yet that could affect your saves or levelling.
-
-
-Made by Imyala. MIT licence — fork it, improve it, ship it in a mod pack, but keep Imyala in the credits, link back to this guide, and if you release a modified version say what you changed.
-
-
-
-
-
-
+Overview Edit
 The problem
 War in the North runs the whole party on the host's machine. In vanilla co-op a joining player doesn't bring a character — they just take control of one of the host's three heroes. That hero lives in the host's save, so nothing you do carries back to your own game. Leave the session and your friend keeps the levels and loot; you go home with nothing.
 
@@ -57,7 +44,6 @@ If you level up in someone else's game and then go back to your own lobby, the l
 
 Workaround: play a bit of your own game until you reach a checkpoint. That forces a save, and the lobby will show your correct level.
 In-game chat Edit
-In-game chat included
 This mod also re-enables the in-game co-op chat, and messages show players' Steam names. You don't need to install the separate Text Chat mod on top of this one.
 Installation Edit
 Both the host and the guest need the mod installed. It only works when both sides are running the same version.
