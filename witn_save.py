@@ -76,12 +76,13 @@ NCHUNK, SUMMARY = 29, 0x200
 HDR = 4 + 4 * NCHUNK + SUMMARY          # 0x278
 # Per-chunk format stamp = the Steam changelist of the game build that wrote
 # the chunk (the engine's build-info constructor stores it; Patch 1 moved it
-# from 519682 to 530219).  A save can legitimately mix stamps once the game
+# from 519682 to 530219, Patch 2 to 558552).  A save can legitimately mix stamps once the game
 # has been updated mid-playthrough, so verify() only flags stamps it has never
 # seen.  Never rewrite a stamp: the engine wrote it, leave it.
 STAMPS = {
     0x0007EE02: 'launch build (changelist 519682)',
     0x0008172B: 'Patch 1 / v1.000.003 (changelist 530219)',
+    0x000885D8: 'Patch 2 / v1.000.004 (changelist 558552)',
 }
 STAMP = 0x0007EE02          # kept for older scripts that import it
 
@@ -181,7 +182,36 @@ def cmd_info(a):
     print("  crc       " + ("all 29 chunks OK" if not bad else f"BAD in chunks {bad}"))
 
 
-DEFAULT_SAVE_DIR = os.path.expandvars(r'%LOCALAPPDATA%\Aspyr\War in the North')
+def find_save_dir():
+    """The game's save folder.  Windows: %LOCALAPPDATA%\Aspyr\War in the North.
+    Linux (Steam Deck, Steam on Linux): the same path inside the game's Proton
+    prefix - steamapps/compatdata/2523770/pfx/drive_c/users/steamuser/... -
+    looked for beside the game folder first (that follows an SD-card install),
+    then in the usual Steam library spots.  Anything else (Winlator, GameHub,
+    a plain Wine prefix): the first drive_c/users/*/AppData/... that exists
+    under ~/.wine, or --dir."""
+    if os.name == 'nt':
+        return os.path.expandvars(r'%LOCALAPPDATA%\Aspyr\War in the North')
+    tail = 'pfx/drive_c/users/steamuser/AppData/Local/Aspyr/War in the North'
+    cands = []
+    here = os.path.abspath(os.getcwd()).replace('\\', '/')
+    i = here.lower().rfind('/steamapps/')
+    if i >= 0:
+        cands.append(here[:i] + '/steamapps/compatdata/2523770/' + tail)
+    home = os.path.expanduser('~')
+    for lib in (home + '/.local/share/Steam', home + '/.steam/steam', home + '/.var/app/com.valvesoftware.Steam/.local/share/Steam'):
+        cands.append(lib + '/steamapps/compatdata/2523770/' + tail)
+    import glob as _g
+    cands += _g.glob('/run/media/*/steamapps/compatdata/2523770/' + tail)
+    cands += _g.glob('/run/media/*/*/steamapps/compatdata/2523770/' + tail)
+    cands += _g.glob(home + '/.wine/drive_c/users/*/AppData/Local/Aspyr/War in the North')
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return cands[0] if cands else home + '/Aspyr/War in the North'
+
+
+DEFAULT_SAVE_DIR = find_save_dir()
 
 
 def cmd_latest(a):
@@ -309,12 +339,9 @@ def parse_bank(path):
     if len(d) < 12 or struct.unpack_from('<I', d, 0)[0] != BANK_MAGIC:
         return None
     ver, slot = struct.unpack_from('<II', d, 4)
-    if ver not in (1, 2, 3):
+    if ver not in (1, 2):
         return None
-    # v3 (BYOH 1.13): 8 bytes of FILETIME after the header - the last-write
-    # time of the save the hero was sent from; sync-lobby folds by hand
-    # regardless, so it is only skipped here
-    groups, q = {}, 20 if ver == 3 else 12
+    groups, q = {}, 12
     while q + 8 <= len(d):
         base, ln = struct.unpack_from('<II', d, q); q += 8
         if base not in BANK_GROUP_BASE or q + ln > len(d):
@@ -477,7 +504,7 @@ def main():
                        help='fold the BYOH bank files into your newest campaign save so the '
                             'save list / lobby show the right level without playing first')
     p.add_argument('sav', nargs='?', help='a specific .sav (default: newest in the save folder)')
-    p.add_argument('--dir', help='save folder (default: %%LOCALAPPDATA%%\\Aspyr\\War in the North)')
+    p.add_argument('--dir', help='save folder (default: the game\'s own - %%LOCALAPPDATA%%\\Aspyr\\War in the North, or the Proton/Wine prefix equivalent on Linux)')
     p.add_argument('--out', help='write here instead of overwriting in place (in-place keeps a .bak)')
     p.add_argument('--force', action='store_true')
     p.set_defaults(fn=cmd_synclobby)

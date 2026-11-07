@@ -1,0 +1,77 @@
+============================================================
+ War in the North - Co-op Hero Sync
+ Author:  Imyala
+ Version: 1.4
+ Licensed under MIT. Copyright (c) 2026 Imyala.
+ Keep this header intact in forks and redistributions.
+============================================================
+
+The experiment that decides everything
+======================================
+
+WHAT I FOUND IN THE EXE
+  The engine already has a client-side save path.  It is not missing, it is
+  gated.  Chain, all verified in the disassembly:
+
+    * When a checkpoint fires, the host broadcasts RequestSaveMsg
+      (built at 0x140429BAC, sent only when IsMultiplayer).
+    * RequestSaveMsg::Handle (0x1404CBC90) runs on the receiving side and
+      calls RequestSave(0x14042BDF0), which sets a pending-save flag at
+      [mgr+0x1F4] and a countdown at [mgr+0x1F8].
+    * A per-frame update (0x140429265) watches that flag, calls a readiness
+      gate (0x14042C3C0), and only proceeds once four state fields are all
+      zero: [+0x130], [+0x138], [+0x160], [+0x1D0].  Otherwise it resets the
+      countdown and waits.
+    * The normal SaveCheckPoint script command (0x14042E470) deliberately
+      bails on that side - the client is not supposed to save that way.
+
+  Four "nothing in progress" conditions plus a timer is exactly the shape of
+  a save that only lands when the game is quiet.  That is almost certainly
+  what the Steam guide's ritual - go to town, trade with a merchant, wait for
+  the icon - is really doing: forcing a quiet moment so the gate opens.
+
+WHAT I CANNOT TELL WITHOUT RUNNING IT
+  Whether that client save writes YOUR character into YOUR save folder, or
+  only syncs state to the host.  Static analysis stops here.  Two minutes in
+  game settles it.
+
+THE TEST
+  Both of you need the patched exe (any of the packages).
+
+  0  Note what is in your save folder right now:
+         %LOCALAPPDATA%\Aspyr\War in the North
+     python witn_save.py latest      (write down the level and XP)
+
+  1  Join his game.  Play far enough to earn some XP - a level, ideally.
+
+  2  Stand somewhere quiet.  Not in combat, not in a menu, not mid-cutscene.
+     Press F6.  That is the new key: it hands the engine the exact same
+     request the host normally sends, so the client save path runs on demand
+     instead of whenever the netcode remembers.
+
+  3  Wait a few seconds - the gate has a countdown - then press F5 too, which
+     is the direct checkpoint save.  Pressing both covers either outcome.
+
+  4  Quit properly.  Pause menu, disconnect, let it return to the main menu.
+     Never alt-F4 - the Steam guide is right about that much.
+
+  5  Back at your machine:
+         python witn_save.py latest
+
+WHAT THE ANSWER MEANS
+  A new .sav appeared, and your hero shows the XP you earned in his game
+      The engine does what you want natively.  The client keeps its own
+      character; the only real bug is that the save trigger is unreliable,
+      and F6 fixes that.  witn_coop.py and the shared folder become
+      unnecessary - delete them.
+
+  A new .sav appeared but your hero is unchanged, or the party is his
+      The client save writes session state, not your character.  The shared
+      folder approach stands.
+
+  No new .sav at all
+      The gate never opened.  Tell me where you were standing and what was on
+      screen; the four conditions above are specific enough to chase.
+
+Either way, one test tells us which of two very different projects to finish.
+
