@@ -1,7 +1,7 @@
 ============================================================
  War in the North - Co-op Hero Sync
  Author:  Imyala
- Version: 1.5
+ Version: 1.5.1
  Licensed under MIT. Copyright (c) 2026 Imyala.
  Keep this header intact in forks and redistributions.
 ============================================================
@@ -58,6 +58,12 @@ WHY A SHARED FOLDER IS NEEDED
 
   Whatever you use, it has to appear as a normal folder in Explorer with a
   drive letter or path.  That is the only requirement.
+
+1.5.1 - INSTALLER HARDENING
+  The hero sync and the save keys are byte-for-byte 1.5.  install.bat now
+  checks that the "python" it found really is Python 3 (not the Microsoft
+  Store placeholder), and the save-key patcher prints its version and the
+  game build first and explains "the game is still running" in plain words.
 
 1.5 - GAME UPDATE (Patch 2 / v1.000.004, 3 Nov 2026)
   The Patch 2 executable no longer imports GetKeyState, which the F5/F6 key

@@ -2,7 +2,7 @@
 rem ============================================================
 rem  War in the North - Co-op Hero Sync
 rem  Author:  Imyala
-rem  Version: 1.5
+rem  Version: 1.5.1
 rem  Licensed under MIT. Copyright (c) 2026 Imyala.
 rem  Keep this header intact in forks and redistributions.
 rem ============================================================
@@ -11,13 +11,20 @@ title War in the North - Co-op Hero Sync
 
 if not exist witn.exe goto nogame
 
+rem --- find a Python 3 that actually runs.  "where python" is not enough: on
+rem     a fresh Windows it finds the Microsoft Store placeholder, which is not
+rem     Python at all.  Each candidate is asked to start and say it is 3.x.
 set PY=
-where py >nul 2>&1 && set PY=py -3
-if not defined PY goto trypython
-goto havepython
-:trypython
-where python >nul 2>&1 && set PY=python
-if not defined PY goto nopython
+py -3 -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >nul 2>&1
+if not errorlevel 1 set PY=py -3
+if defined PY goto havepython
+python -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >nul 2>&1
+if not errorlevel 1 set PY=python
+if defined PY goto havepython
+python3 -c "import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)" >nul 2>&1
+if not errorlevel 1 set PY=python3
+if defined PY goto havepython
+goto nopython
 :havepython
 
 echo.

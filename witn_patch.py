@@ -2,7 +2,7 @@
 # ============================================================
 #  War in the North - Widescreen Mod
 #  Author:  Imyala
-#  Version: 1.9
+#  Version: 1.9.1
 #  Guide:   https://steamcommunity.com/sharedfiles/filedetails/?id=3786147705
 #  Licensed under MIT. Copyright (c) 2026 Imyala.
 #  Keep this header intact in forks and redistributions.
@@ -102,7 +102,10 @@ __author__ = 'Imyala'
 __license__ = 'MIT'
 __credits__ = ['Imyala']
 import argparse
-import hashlib, os, shutil, struct
+import hashlib, os, re, shutil, struct, subprocess, sys
+
+VERSION = '1.9.1'
+BANNER = f'War in the North - Widescreen / Save Keys patcher {VERSION} - by Imyala (MIT licence)'
 
 ASPECTS = struct.pack('<4f', 16 / 9, 16 / 10, 4 / 3, 5 / 4)
 SLOT_219, SLOT_329 = 3, 2      # the 5:4 entry, and the 4:3 entry
@@ -210,7 +213,10 @@ def find(data, pattern, what):
             hits.append(i)
     if not hits:
         raise SystemExit(f"{what}: not found - wrong file, already patched, or "
-                         f"the game was updated")
+                         f"the game was updated.\n"
+                         f"Nothing was changed.  If the game has just had an update, this "
+                         f"version of the mod ({VERSION})\nis older than the game: get the "
+                         f"newest one from the guide.")
     if len(hits) > 1:
         raise SystemExit(f"{what}: {len(hits)} candidates {hits}; refusing to guess")
     return hits[0]
@@ -238,11 +244,24 @@ def constants(data, secs, off, idx):
     return c1280, c720
 
 
+def parse_res(text):
+    """(width, height) from whatever a person types for a resolution:
+    3440x1440, 3440 x 1440, 3440X1440, 3440*1440, 3440,1440 ...  Exactly two
+    numbers, in that order; anything else is refused with a plain message."""
+    nums = re.findall(r'\d+', str(text))
+    if len(nums) != 2:
+        raise SystemExit(f"'{str(text).strip()}' is not a resolution - it must look like "
+                         f"3440x1440 (width x height)")
+    w, h = int(nums[0]), int(nums[1])
+    if not (320 <= w <= 32768 and 200 <= h <= 16384):
+        raise SystemExit(f"{w}x{h} is not a screen resolution - it must look like "
+                         f"3440x1440 (width x height)")
+    return w, h
+
+
 def patch_resolution(data, secs, res, keep43=False):
-    try:
-        w, h = (int(x) for x in res.lower().split('x'))
-    except ValueError:
-        raise SystemExit("--res must look like 3440x1440")
+    w, h = parse_res(res)
+    res = f'{w}x{h}'
     a = w / h
     is219 = 2.30 <= a <= 2.45
     is329 = 3.45 <= a <= 3.65
@@ -1447,7 +1466,13 @@ def guard_foreign(exe, backup, stamp):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--exe', default='witn.exe')
-    ap.add_argument('--res', default='3440x1440')
+    ap.add_argument('--res', nargs='+', default=['3440x1440'],
+                    help='the resolution you play at, e.g. 3440x1440 (3440 x 1440 and '
+                         '3440*1440 are understood too)')
+    ap.add_argument('--setup', action='store_true',
+                    help='the whole guided install, as install.bat runs it: looks at '
+                         'your monitor, asks for the resolution, patches witn.exe and '
+                         'then repositions the HUD (witn_hud_shift.py)')
     ap.add_argument('--no-res', action='store_true',
                     help='skip the resolution unlock - use with --no-gui when you play '
                          'at a normal aspect ratio and only want the quicksave key')
@@ -1503,7 +1528,134 @@ def main():
                     help='adopt the CURRENT witn.exe as the new stock baseline before '
                          'patching - use after installing a mod that replaces witn.exe')
     a = ap.parse_args()
+    a.res = ' '.join(a.res) if isinstance(a.res, list) else a.res
 
+    # the version goes first in the output, so a pasted log or a screenshot
+    # always says which release of the mod produced it
+    try:
+        sys.stdout.reconfigure(line_buffering=True)   # keep our lines in order with the HUD tool's
+    except Exception:
+        pass
+    print(BANNER)
+    if a.setup:
+        return setup(a)
+    apply_patches(a)
+
+
+def detect_screen():
+    """(width, height) of the main monitor in real pixels, or None when there
+    is no way to ask (not Windows, or the call fails).  Only ever used to
+    offer a default - the player's own answer always wins."""
+    try:
+        import ctypes
+        u = ctypes.windll.user32
+        try:
+            u.SetProcessDPIAware()          # real pixels, not the scaled desktop
+        except Exception:
+            pass
+        w, h = int(u.GetSystemMetrics(0)), int(u.GetSystemMetrics(1))
+        if w >= 640 and h >= 400:
+            return w, h
+    except Exception:
+        pass
+    return None
+
+
+WIDE = 16 / 9 + 0.02          # anything wider than this is treated as ultrawide
+
+
+def setup(a):
+    """install.bat's whole job, in one place that can be tested: pick the
+    resolution, patch the exe, reposition (or leave alone) the HUD."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    hud_tool = os.path.join(here, 'witn_hud_shift.py')
+    if not os.path.isfile(a.exe):
+        raise SystemExit(f"{a.exe} is not in this folder.  Copy every file from the package "
+                         f"into your game folder -\nthe one that contains witn.exe "
+                         f"(...\\steamapps\\common\\LORWIN) - and run install.bat from there.")
+    if not os.path.isfile(hud_tool):
+        raise SystemExit("witn_hud_shift.py is missing - copy EVERY file from the package "
+                         "into the game folder, not just some of them.")
+    default, scr = '3440x1440', detect_screen()
+    print()
+    if scr:
+        default = f'{scr[0]}x{scr[1]}'
+        kind = 'ultrawide' if scr[0] / scr[1] > WIDE else 'not ultrawide'
+        print(f"  Your main monitor is {default} ({kind}).  Press Enter to use that,")
+        print(f"  or type the resolution you play at, for example 3440x1440 or 5120x1440.")
+    else:
+        print("  Your monitor resolution, for example 3440x1440 or 5120x1440.")
+    print("  One build covers 2560x1080, 3440x1440, 3840x1600 and 5120x1440, so this")
+    print("  only picks which family goes in the primary slot.")
+    w = h = None
+    for _ in range(5):
+        try:
+            ans = input(f"  Resolution [{default}]: ").strip()
+        except EOFError:
+            ans = ''
+        try:
+            w, h = parse_res(ans or default)
+            break
+        except SystemExit as e:
+            print(f"  {e}")
+    if w is None:
+        raise SystemExit("no usable resolution was given - run install.bat again")
+    res = f'{w}x{h}'
+    wide = w / h > WIDE
+
+    print()
+    print(f"  Patching witn.exe for {res} ...")
+    # A 16:9 or 16:10 screen needs no aspect slot of its own, so the exe gets
+    # the standard pair (21:9 and 32:9 selectable) and everything else - split
+    # screen, F5/F6, the FOV keys - exactly as on an ultrawide.
+    a.res = res if wide else '3440x1440'
+    apply_patches(a)
+
+    print()
+    hud_stamp = os.path.join('res', 'gui', 'hud', '_bin', 'pc64', 'hud_hd.s2.sdf.wpatch')
+    if wide:
+        print("  Repositioning the HUD ...")
+        sys.stdout.flush()
+        rc = subprocess.call([sys.executable, hud_tool, '--res', res])
+    elif os.path.isfile(hud_stamp):
+        print(f"  {res} is not ultrawide, so the HUD belongs where the game put it -")
+        print("  putting back the stock layout an earlier ultrawide install had moved ...")
+        sys.stdout.flush()
+        rc = subprocess.call([sys.executable, hud_tool, '--revert'])
+    else:
+        print(f"  HUD: {res} is not ultrawide, so the stock layout is already right -")
+        print("  nothing to move.")
+        rc = 0
+    if rc:
+        raise SystemExit(rc)
+    print()
+    print(f"  Done.  Fully quit the game before launching it, then pick {res}")
+    print("  in the video options.  F5 quicksaves out in the levels, F6 in the hub")
+    print("  towns (Bree, Rivendell, Nordinbad, Sarn Ford).  Numpad - / + / * zoom the")
+    print("  camera out / in / back.  Two pads plugged in before launch = split screen.")
+    print()
+    print("  To undo:  witn_patch.py --revert  and  witn_hud_shift.py --revert")
+
+
+def _write_exe(path, blob):
+    """Write the executable through a temp file and rename it into place, so
+    witn.exe is always either the old file or the complete new one."""
+    tmp = path + '.tmp'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def apply_patches(a):
     if a.save_only:
         if a.no_savekey:
             raise SystemExit("--save-only and --no-savekey together would leave "
@@ -1514,6 +1666,11 @@ def main():
         raise SystemExit(f"{a.exe} not found - run from the game folder or use --exe")
     backup = a.exe + '.original'
     stamp = a.exe + '.wpatch'
+    print(f"  game build : {_build_name(_build_id(a.exe))}")
+    # Windows will not let a running program's file be opened for writing, so
+    # this catches "the game is still open" before a single thing is changed.
+    with open(a.exe, 'r+b'):
+        pass
 
     if a.revert:
         if not os.path.isfile(backup):
@@ -1576,12 +1733,30 @@ def main():
                    textclip=not a.no_text_clip and not a.no_gui,
                    canvas_sites=canvas_sites,
                    split_fov=not a.no_split_fov)                 # must be last
-    open(a.exe, 'wb').write(bytes(data))
+    _write_exe(a.exe, bytes(data))
     open(stamp, 'w').write(
         _sha(a.exe) + ' ' +
         ('save-only' if (a.no_res and a.no_gui) else 'ultrawide') + '\n')
     print("done - fully quit the game before relaunching")
 
 
+_LOCKED = """
+Windows would not let the installer write {name}.
+
+  1. Fully quit the game first (check Task Manager for a leftover witn.exe).
+  2. If the game is installed under "Program Files", right-click install.bat
+     and choose "Run as administrator".
+  3. If an antivirus or Windows "Controlled folder access" guards the folder,
+     allow Python there, then run this again.
+  4. Make sure the files are not marked read-only (right-click the game
+     folder, Properties, untick Read-only).
+
+Nothing was left half-applied: witn.exe is only ever replaced in one go."""
+
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except PermissionError as e:
+        raise SystemExit(_LOCKED.format(name=os.path.basename(str(e.filename or 'witn.exe'))))
+    except KeyboardInterrupt:
+        raise SystemExit("\ncancelled - nothing further was changed")
